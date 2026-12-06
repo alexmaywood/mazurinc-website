@@ -149,6 +149,8 @@ handle(el('settings'),'click',async()=>{
 });
 const localImages = new Map();
 function clearPreviewImages() {
+  const clip=el('clip');
+  clip.pause(); clip.removeAttribute('src'); clip.load(); clip.hidden=true;
   for (const url of localImages.values()) URL.revokeObjectURL(url);
   localImages.clear();
   for (const id of ['previewLogo','previewImage']) {
@@ -160,6 +162,14 @@ function previewImages(row) {
   for (const [input, output, key] of [['imageUpload','previewImage','image_id'],['logoUpload','previewLogo','logo_id']]) {
     const file=el(input).files[0];
     const img=el(output);
+    if (input==='imageUpload' && (file ? isVideo(file) : row?.image_id?.[14]==='8')) {
+      const clip=el('clip');
+      if (file && file.size>10485760) { el('message').textContent='Choose a video up to 10 MB.'; continue; }
+      clip.src=file ? URL.createObjectURL(file) : new URL('/storage/v1/object/public/advertising-media/'+encodeURIComponent(row.image_id)+'.mp4',projectURL);
+      if(file) localImages.set('clip',clip.src);
+      clip.hidden=false; clip.muted=true;
+      continue;
+    }
     if (file && file.type==='image/png' && file.size<=2097152) {
       const url=URL.createObjectURL(file);
       localImages.set(output,url); img.src=url;
@@ -169,6 +179,24 @@ function previewImages(row) {
     img.hidden=false;
     img.onerror=()=>{img.hidden=true};
   }
+}
+function isVideo(file) {
+  return file.type==='video/mp4' || (!file.type && /\.mp4$/i.test(file.name));
+}
+async function videoUpload(file) {
+  const clip=el('clip');
+  if (file.size>10485760) throw Error('Choose an MP4 up to 10 MB.');
+  if (clip.readyState<2 || !clip.videoWidth) throw Error('Play the preview first. Use an H.264 MP4.');
+  const canvas=document.createElement('canvas');
+  const scale=Math.min(1,640/Math.max(clip.videoWidth,clip.videoHeight));
+  canvas.width=Math.max(1,Math.round(clip.videoWidth*scale));
+  canvas.height=Math.max(1,Math.round(clip.videoHeight*scale));
+  canvas.getContext('2d').drawImage(clip,0,0,canvas.width,canvas.height);
+  const poster=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if (!poster) throw Error('Unable to preview this video.');
+  const length=new DataView(new ArrayBuffer(4));
+  length.setUint32(0,poster.size);
+  return new Blob([length.buffer,poster,file],{type:'application/octet-stream'});
 }
 list.onchange=select; form.oninput=preview;
 for (const input of ['logoUpload','imageUpload']) {
@@ -182,10 +210,12 @@ handle(form,'submit',async()=>{
   for (const [input,key] of [['imageUpload','image_id'],['logoUpload','logo_id']]) {
     const file=el(input).files[0];
     if(!file) continue;
-    if(file.size>2097152 || file.type!=='image/png') throw Error('Select a PNG image up to 2 MB.');
+    const video=input==='imageUpload' && isVideo(file);
+    if(!video && (file.size>2097152 || file.type!=='image/png')) throw Error('Select a PNG image up to 2 MB.');
+    const body=video ? await videoUpload(file) : file;
     const response=await fetch(new URL('/functions/v1/advertising-media',projectURL),{
-      method:'POST',credentials:'omit',headers:{Authorization:'Bearer '+token,apikey:publishableKey,'Content-Type':'image/png'},body:file});
-    if(!response.ok) throw Error('Image upload failed. The campaign has not been saved.');
+      method:'POST',credentials:'omit',headers:{Authorization:'Bearer '+token,apikey:publishableKey,'Content-Type':body.type},body});
+    if(!response.ok) throw Error((await response.json().catch(()=>({}))).error || 'Media upload failed.');
     data[key]=(await response.json()).id;
   }
   const id=list.value||crypto.randomUUID();
