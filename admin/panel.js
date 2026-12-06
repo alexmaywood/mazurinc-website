@@ -4,6 +4,7 @@ const el = id => document.getElementById(id);
 const form = el('editor'), list = el('campaigns');
 let token = '', campaigns = [];
 function signOut() {
+  el('passwordEditor').reset(); el('passwordEditor').hidden=true;
   clearReport(); clearPreviewImages();
   token = ''; campaigns = []; list.replaceChildren(); form.reset();
   el('previewTitle').textContent = ''; el('previewText').textContent = '';
@@ -47,11 +48,18 @@ function handle(node,event,fn) {
   });
 }
 const pendingKey = 'truckstopbeer.advertising.pkce';
-async function enterPanel(auth) {
+async function enterPanel(auth, passwordRecovery = false) {
   token = auth.access_token;
   try {
     if (!token || await api('/rest/v1/rpc/is_ad_owner','POST',{}) !== true) {
       throw Error('Owner access is required.');
+    }
+    if (passwordRecovery) {
+      el('login').hidden=true;
+      el('panel').hidden=true;
+      el('passwordEditor').hidden=false;
+      el('newPassword').focus();
+      return;
     }
     const [settings] = await api('/rest/v1/ad_settings?select=enabled,popups_enabled');
     el('enabled').checked = settings.enabled;
@@ -74,20 +82,31 @@ handle(el('login'),'submit',async()=>{
 function base64url(bytes) {
   return btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
 }
-handle(el('emailLink'),'click',async()=>{
+async function requestEmail(purpose) {
   const email = el('login').elements.email;
   if (!email.reportValidity()) return;
+  const recovery = purpose === 'password';
+  if (recovery && email.value.trim().toLowerCase() !== 'contact@mazurinc.com') throw Error('Enter the advertising owner email.');
   const callback = new URL(location.pathname, location.origin);
   if (callback.protocol !== 'https:') throw Error('Open the secure hosted advertising panel to sign in.');
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  localStorage.setItem(pendingKey, JSON.stringify({verifier, requested:Date.now()}));
-  await api('/auth/v1/otp?redirect_to='+encodeURIComponent(callback.href),'POST',{
-    email:email.value.trim(), create_user:false, code_challenge:base64url(new Uint8Array(digest)),
+  localStorage.setItem(pendingKey, JSON.stringify({verifier, purpose, requested:Date.now()}));
+  await api((recovery ? '/auth/v1/recover' : '/auth/v1/otp')+'?redirect_to='+encodeURIComponent(callback.href),'POST',{
+    email:email.value.trim(), ...(recovery ? {} : {create_user:false}), code_challenge:base64url(new Uint8Array(digest)),
     code_challenge_method:'s256'
   });
-  el('message').textContent='Open the newest sign-in email in this browser.';
-});
+  el('message').textContent=recovery
+    ? 'Open the newest password email in this browser to choose your password.'
+    : 'Open the newest sign-in email in this browser.';
+}
+for (const [id,purpose] of [['emailLink','login'],['setupPassword','password'],['forgotPassword','password']]) {
+  handle(el(id),'click',async()=>{
+    const buttons=['emailLink','setupPassword','forgotPassword'].map(el);
+    buttons.forEach(b=>b.disabled=true);
+    try { await requestEmail(purpose) } finally { buttons.forEach(b=>b.disabled=false) }
+  });
+}
 async function finishEmailSignIn() {
   const url = new URL(location.href);
   const code = url.searchParams.get('code');
@@ -102,9 +121,27 @@ async function finishEmailSignIn() {
   const auth = await api('/auth/v1/token?grant_type=pkce','POST',{
     auth_code:code, code_verifier:pending.verifier
   });
-  await enterPanel(auth);
+  await enterPanel(auth, pending.purpose === 'password');
 }
 finishEmailSignIn().catch(error=>{signOut();el('message').textContent=error.message;});
+handle(el('cancelPassword'),'click',async()=>{
+  try { await api('/auth/v1/logout?scope=local','POST') } finally { signOut() }
+});
+handle(el('passwordEditor'),'submit',async()=>{
+  const password=el('newPassword').value;
+  if (password !== el('confirmPassword').value) throw Error('The passwords do not match.');
+  if (!token || el('passwordEditor').hidden) throw Error('Open a new password email.');
+  const save=el('passwordEditor').querySelector('[type=submit]');
+  save.disabled=true;
+  try {
+    const user=await api('/auth/v1/user','PUT',{password});
+    if (!user?.id) throw Error('Password update could not be verified.');
+    try { await api('/auth/v1/logout?scope=global','POST') } finally {
+      signOut();
+      el('message').textContent='Password saved. Sign in with your email and new password.';
+    }
+  } finally { save.disabled=false }
+});
 handle(el('logout'),'click',async()=>{try{await api('/auth/v1/logout?scope=local','POST')}finally{signOut()}});
 handle(el('settings'),'click',async()=>{
   await api('/rest/v1/ad_settings?singleton=eq.true','PATCH',{enabled:el('enabled').checked,popups_enabled:el('popups').checked});
