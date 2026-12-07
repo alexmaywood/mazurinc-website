@@ -2,10 +2,10 @@
 import { projectURL, publishableKey } from './deployment.js';
 const el = id => document.getElementById(id);
 const form = el('editor'), list = el('campaigns');
-let token = '', campaigns = [];
+let token = '', campaigns = [], upgraded = false;
 function signOut() {
   el('passwordEditor').reset(); el('passwordEditor').hidden=true;
-  clearReport(); clearPreviewImages();
+  clearReport(); clearPreviewImages(); el('savedMedia').textContent=''; el('usageStatus').textContent='';
   token = ''; campaigns = []; list.replaceChildren(); form.reset();
   el('previewTitle').textContent = ''; el('previewText').textContent = '';
   el('panel').hidden = true; el('login').hidden = false;
@@ -16,11 +16,16 @@ async function api(path, method='GET', data) {
       'Content-Type':'application/json'}, body:data===undefined ? undefined : JSON.stringify(data)});
   if (!response.ok) {
     if (response.status===401) signOut();
-    throw Error('Request failed ('+response.status+'). Check your sign-in and try again.');
+    throw Object.assign(Error('Request failed ('+response.status+'). Check your sign-in and try again.'),{status:response.status});
   }
   const raw=await response.text(); return raw ? JSON.parse(raw) : null;
 }
 function preview() {
+  const placement=form.elements.placement.value, size=form.elements.size.selectedIndex;
+  const heights=placement==='side'?[56,72,96]:['card','popup'].includes(placement)?[88,132,176]:[56,88,120];
+  const article=document.querySelector('.preview'), h=heights[size]||88;
+  article.style.setProperty('--ah',h+'px'); article.style.setProperty('--aw',placement==='side'?h+'px':'100%');
+  article.dataset.placement=placement;
   el('previewTitle').textContent=form.elements.title.value;
   el('previewText').textContent=form.elements.body.value;
 }
@@ -34,11 +39,14 @@ function select() {
       const d=new Date(row[field.name]); field.value=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
     } else field.value=row[field.name]??'';
   }
-  el('remove').disabled=!row; preview(); previewImages(row);
+  if(row?.large_art)form.elements.size.value='large';
+  el('savedMedia').textContent=row ? [row.image_id && 'Campaign media: '+row.image_id+(row.image_id[14]==='8'?'.mp4 + poster':'.png'),row.logo_id && 'Logo: '+row.logo_id+'.png',row.video_url].filter(Boolean).join(' · ') : '';
+  el('archive').disabled=!row || !upgraded; el('archive').textContent=row?.archived?'Restore as draft':'Archive campaign';
+  el('remove').disabled=!row; preview(); previewImages(row); externalPreview();
 }
 async function reload(id='') {
   campaigns=await api('/rest/v1/ad_campaigns?removed=eq.false&order=starts_at.desc');
-  list.replaceChildren(new Option('New campaign',''),...campaigns.map(c=>new Option(c.advertiser+' — '+c.title,c.id)));
+  list.replaceChildren(new Option('New campaign',''),...campaigns.map(c=>new Option(c.advertiser+' — '+c.title+' · '+(c.archived?'Archived':c.test_only?'Test':!c.active?'Paused':Date.parse(c.ends_at)<=Date.now()?'Expired':Date.parse(c.starts_at)>Date.now()?'Scheduled':'Active'),c.id)));
   list.value=id; select();
 }
 function handle(node,event,fn) {
@@ -64,6 +72,13 @@ async function enterPanel(auth, passwordRecovery = false) {
     const [settings] = await api('/rest/v1/ad_settings?select=enabled,popups_enabled');
     el('enabled').checked = settings.enabled;
     el('popups').checked = settings.popups_enabled;
+    // Detect the additive columns with an authorized, zero-row read.
+    try { await api('/rest/v1/ad_campaigns?select=large_art&limit=0'); upgraded=true }
+    catch(error){ if(error.status!==400 && error.status!==404)throw error; upgraded=false }
+    for(const field of [form.elements.video_url,form.elements.test_only,el('archive'),el('usage')]) field.disabled=!upgraded;
+    form.elements.size.querySelector('option[value="large"],option:last-child').disabled=!upgraded;
+    el('releaseStatus').hidden=upgraded;
+    el('sample').value=upgraded?'live':'legacy';
     await reload();
     el('login').hidden = true;
     el('panel').hidden = false;
@@ -164,7 +179,6 @@ function previewImages(row) {
     const img=el(output);
     if (input==='imageUpload' && (file ? isVideo(file) : row?.image_id?.[14]==='8')) {
       const clip=el('clip');
-      if (file && file.size>10485760) { el('message').textContent='Choose a video up to 10 MB.'; continue; }
       clip.src=file ? URL.createObjectURL(file) : new URL('/storage/v1/object/public/advertising-media/'+encodeURIComponent(row.image_id)+'.mp4',projectURL);
       if(file) localImages.set('clip',clip.src);
       clip.hidden=false; clip.muted=true;
@@ -185,8 +199,9 @@ function isVideo(file) {
 }
 async function videoUpload(file) {
   const clip=el('clip');
-  if (file.size>10485760) throw Error('Choose an MP4 up to 10 MB.');
+
   if (clip.readyState<2 || !clip.videoWidth) throw Error('Play the preview first. Use an H.264 MP4.');
+  if (!Number.isFinite(clip.duration) || clip.duration<=0 || clip.duration>240) throw Error('Choose a video up to four minutes long.');
   const canvas=document.createElement('canvas');
   const scale=Math.min(1,640/Math.max(clip.videoWidth,clip.videoHeight));
   canvas.width=Math.max(1,Math.round(clip.videoWidth*scale));
@@ -194,16 +209,31 @@ async function videoUpload(file) {
   canvas.getContext('2d').drawImage(clip,0,0,canvas.width,canvas.height);
   const poster=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
   if (!poster) throw Error('Unable to preview this video.');
+  if(el('compressVideo').checked)file=await compressMP4(file);
+  if(file.size>33554432)throw Error('Select compression or use an external HTTPS video URL for files over 32 MiB.');
   const length=new DataView(new ArrayBuffer(4));
   length.setUint32(0,poster.size);
   return new Blob([length.buffer,poster,file],{type:'application/octet-stream'});
 }
 list.onchange=select; form.oninput=preview;
 for (const input of ['logoUpload','imageUpload']) {
-  el(input).onchange=()=>previewImages(campaigns.find(c=>c.id===list.value));
+  el(input).onchange=()=>{previewImages(campaigns.find(c=>c.id===list.value));externalPreview()};
 }
 handle(form,'submit',async()=>{
   const data=Object.fromEntries(new FormData(form));
+  data.large_art=data.size==='large'; if(data.large_art)data.size='standard';
+  data.test_only=form.elements.test_only.checked;
+  if(data.test_only && form.elements.active.checked)throw Error('Test campaigns must stay paused.');
+  data.video_url=(data.video_url||'').trim()||null;
+  if(data.video_url){
+    const u=new URL(data.video_url);
+    if(u.protocol!=='https:' || u.username || u.password)throw Error('Use a public HTTPS video URL.');
+    const clip=el('clip');
+    if(clip.src!==u.href || !Number.isFinite(clip.duration) || clip.duration<=0 || clip.duration>240)throw Error('Preview a playable external video up to four minutes long before saving.');
+    const existing=campaigns.find(c=>c.id===list.value);
+    if(!el('imageUpload').files[0] && !existing?.image_id && !el('logoUpload').files[0] && !existing?.logo_id)throw Error('Choose a PNG poster or logo for the external video.');
+    if(isVideo(el('imageUpload').files[0]||{}))throw Error('Choose a PNG poster when using external video.');
+  }
   const url=new URL(data.destination); if(url.protocol!=='https:'||url.username||url.password) throw Error('Use an HTTPS advertiser URL.');
   data.region=data.region.trim().toUpperCase()||null; data.priority=Number(data.priority); data.active=form.elements.active.checked;
   for(const k of ['starts_at','ends_at']) data[k]=new Date(data[k]).toISOString();
@@ -213,11 +243,9 @@ handle(form,'submit',async()=>{
     const video=input==='imageUpload' && isVideo(file);
     if(!video && (file.size>2097152 || file.type!=='image/png')) throw Error('Select a PNG image up to 2 MB.');
     const body=video ? await videoUpload(file) : file;
-    const response=await fetch(new URL('/functions/v1/advertising-media',projectURL),{
-      method:'POST',credentials:'omit',headers:{Authorization:'Bearer '+token,apikey:publishableKey,'Content-Type':body.type},body});
-    if(!response.ok) throw Error((await response.json().catch(()=>({}))).error || 'Media upload failed.');
-    data[key]=(await response.json()).id;
+    data[key]=await uploadMedia(body);
   }
+  if(!upgraded){delete data.video_url; delete data.large_art; delete data.test_only}
   const id=list.value||crypto.randomUUID();
   if(list.value) await api('/rest/v1/ad_campaigns?id=eq.'+id,'PATCH',data);
   else await api('/rest/v1/ad_campaigns','POST',{id,...data});
@@ -228,9 +256,16 @@ handle(el('remove'),'click',async()=>{
   await api('/rest/v1/ad_campaigns?id=eq.'+list.value,'PATCH',{removed:true,active:false});
   await reload(); el('message').textContent='Campaign removed.';
 });
+handle(el('archive'),'click',async()=>{
+  const row=campaigns.find(c=>c.id===list.value);
+  if(!row)return;
+  await api('/rest/v1/ad_campaigns?id=eq.'+row.id,'PATCH',{archived:!row.archived,active:false});
+  await reload(row.id); el('message').textContent=row.archived?'Restored as a paused draft.':'Campaign archived.';
+});
+let csvRows=[];
 let reportGeneration=0;
 function clearReport() {
-  reportGeneration++;
+  reportGeneration++; csvRows=[]; el('csv').disabled=true;
   el('reportBody').replaceChildren(); el('reportTable').hidden=true; el('reportStatus').textContent='';
 }
 const filters=el('reportFilters');
@@ -249,12 +284,17 @@ handle(filters,'submit',async()=>{
   el('reportStatus').textContent='Loading report…';
   try {
     while(true) {
-      const rows=await api('/rest/v1/rpc/ad_report?limit='+perPage+'&offset='+count+'&order=bucket.desc,advertiser,campaign,placement,platform','POST',request);
+      const rpc=upgraded?'ad_report_v2':'ad_report';
+      const order=upgraded?'bucket.desc,advertiser,campaign,title,placement,platform,sample':'bucket.desc,advertiser,campaign,placement,platform';
+      const rows=await api('/rest/v1/rpc/'+rpc+'?limit='+perPage+'&offset='+count+'&order='+order,'POST',request);
       if(generation!==reportGeneration)return;
       for(const row of rows) {
+        if((row.sample||(upgraded?'live':'legacy'))!==el('sample').value)continue;
         const tr=document.createElement('tr');
-        const title=campaigns.find(c=>c.id===row.campaign)?.title || row.campaign;
-        for(const value of [row.bucket,row.advertiser,title,row.placement,row.platform,row.impressions,row.clicks,row.ctr==null?'—':row.ctr+'%']) {
+        const title=row.title||campaigns.find(c=>c.id===row.campaign)?.title || row.campaign;
+        const values=[row.bucket,row.advertiser,title,row.placement,row.platform,row.impressions,row.clicks,row.ctr==null?'—':row.ctr+'%',row.starts??0,row.seconds??0,row.q25??0,row.q50??0,row.q75??0,row.q100??0];
+        csvRows.push(values);
+        for(const value of values) {
           const td=document.createElement('td'); td.textContent=String(value); tr.append(td);
         }
         body.append(tr);
@@ -262,10 +302,64 @@ handle(filters,'submit',async()=>{
       count+=rows.length;
       if(rows.length<perPage)break;
     }
-    el('reportBody').replaceChildren(body); el('reportTable').hidden=count===0;
-    el('reportStatus').textContent=count===0?'No advertising activity in this period.':count+' report rows';
+    el('reportBody').replaceChildren(body); el('reportTable').hidden=csvRows.length===0; el('csv').disabled=!csvRows.length;
+    el('reportStatus').textContent=csvRows.length===0?'No advertising activity in this period.':csvRows.length+' report rows';
   } catch(error) {
     if(generation===reportGeneration)el('reportStatus').textContent='Report unavailable. Try again.';
     throw error;
   }
+});
+
+function externalPreview() {
+  const raw=form.elements.video_url.value.trim();
+  if(!raw)return;
+  try {
+    const url=new URL(raw);
+    if(url.protocol!=='https:' || url.username || url.password)return;
+    const clip=el('clip');clip.src=url.href;clip.hidden=false;clip.muted=true;
+  }catch{}
+}
+form.elements.video_url.onchange=()=>{previewImages(campaigns.find(c=>c.id===list.value));externalPreview()};
+function uploadMedia(body) {
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest(), progress=el('progress');
+    progress.hidden=false;progress.value=0;
+    xhr.open('POST',new URL('/functions/v1/advertising-media',projectURL));
+    xhr.setRequestHeader('Authorization','Bearer '+token);xhr.setRequestHeader('apikey',publishableKey);xhr.setRequestHeader('Content-Type',body.type);
+    xhr.upload.onprogress=e=>{if(e.lengthComputable)progress.value=Math.round(100*e.loaded/e.total)};
+    xhr.onloadend=()=>{progress.hidden=true};
+    xhr.onerror=()=>reject(Error('Upload interrupted. The campaign was not saved.'));
+    xhr.onload=()=>{let result={};try{result=JSON.parse(xhr.responseText)}catch{}
+      if(xhr.status>=200 && xhr.status<300 && result.id)resolve(result.id);else reject(Error(result.error||'Media upload failed.'))};
+    xhr.send(body);
+  });
+}
+function compressMP4(file) {
+  return new Promise((resolve,reject)=>{
+    const frame=document.createElement('iframe');frame.hidden=true;frame.sandbox='allow-scripts';frame.src='./compress.html';
+    const timer=setTimeout(()=>finish(null,'Compression timed out. Try a smaller file or use external hosting.'),15*60000);
+    function finish(blob,error){clearTimeout(timer);window.removeEventListener('message',receive);frame.remove();if(error)reject(Error(error));else resolve(blob)}
+    function receive(e){
+      if(e.source!==frame.contentWindow || e.origin!=='null')return;
+      if(e.data?.ready)frame.contentWindow.postMessage({file},'*');
+      else if(e.data?.blob instanceof Blob)finish(e.data.blob);
+      else if(e.data?.error)finish(null,e.data.error);
+    }
+    window.addEventListener('message',receive);document.body.append(frame);
+    el('message').textContent='Compressing on this device. Keep this tab open.';
+  });
+}
+el('sample').onchange=clearReport;
+el('csv').onclick=()=>{
+  const fields=['Period','Advertiser','Campaign','Placement','Platform','Impressions','Clicks','CTR','Starts','Seconds','25%','50%','75%','100%'];
+  const escape=v=>{let s=String(v??'');if(/^[\s]*[=+@-]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'};
+  const text=[fields,...csvRows].map(row=>row.map(escape).join(',')).join('\r\n');
+  const link=document.createElement('a');link.href=URL.createObjectURL(new Blob(['\ufeff'+text],{type:'text/csv'}));
+  link.download='truckstopbeer-'+el('sample').value+'-ads.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+handle(el('usage'),'click',async()=>{
+  const stats=await api('/rest/v1/rpc/ad_usage','POST',{});
+  const gb=Number(stats.storage_bytes)/1e9;
+  const transfer=Number(stats.hosted_seconds)*1000000/8/1e9;
+  el('usageStatus').textContent=gb.toFixed(3)+' GB of ad storage. Estimated hosted video transfer this month: '+transfer.toFixed(2)+' GB at 1 Mbps. '+(gb>=0.8||transfer>=4?'Approaching a free-plan allowance. ':'')+'Actual billed egress includes other traffic. Check Supabase organization usage for metered totals.';
 });
