@@ -3,10 +3,12 @@ import { projectURL, publishableKey } from './deployment.js';
 const el = id => document.getElementById(id);
 const form = el('editor'), list = el('campaigns');
 let token = '', campaigns = [], upgraded = false;
+const testReports=[];
+let stopTest=()=>{};
 function signOut() {
   el('passwordEditor').reset(); el('passwordEditor').hidden=true;
   clearReport(); clearPreviewImages(); el('savedMedia').textContent=''; el('usageStatus').textContent='';
-  token = ''; campaigns = []; list.replaceChildren(); form.reset();
+  stopTest(); testReports.length=0; token = ''; campaigns = []; list.replaceChildren(); form.reset();
   el('previewTitle').textContent = ''; el('previewText').textContent = '';
   el('panel').hidden = true; el('login').hidden = false;
 }
@@ -21,6 +23,7 @@ async function api(path, method='GET', data) {
   const raw=await response.text(); return raw ? JSON.parse(raw) : null;
 }
 function preview() {
+  stopTest();
   const placement=form.elements.placement.value, size=form.elements.size.selectedIndex;
   const heights=placement==='side'?[56,72,96]:['card','popup'].includes(placement)?[88,132,176]:[56,88,120];
   const article=document.querySelector('.preview'), h=heights[size]||88;
@@ -164,6 +167,7 @@ handle(el('settings'),'click',async()=>{
 });
 const localImages = new Map();
 function clearPreviewImages() {
+  stopTest();
   const clip=el('clip');
   clip.pause(); clip.removeAttribute('src'); clip.load(); clip.hidden=true;
   for (const url of localImages.values()) URL.revokeObjectURL(url);
@@ -283,15 +287,17 @@ handle(filters,'submit',async()=>{
   let count=0;
   el('reportStatus').textContent='Loading report…';
   try {
+    const testing=el('sample').value==='test';
     while(true) {
       const rpc=upgraded?'ad_report_v2':'ad_report';
       const order=upgraded?'bucket.desc,advertiser,campaign,title,placement,platform,sample':'bucket.desc,advertiser,campaign,placement,platform';
-      const rows=await api('/rest/v1/rpc/'+rpc+'?limit='+perPage+'&offset='+count+'&order='+order,'POST',request);
+      const rows=testing ? groupTests(request).slice(count,count+perPage) : await api('/rest/v1/rpc/'+rpc+'?limit='+perPage+'&offset='+count+'&order='+order,'POST',request);
       if(generation!==reportGeneration)return;
       for(const row of rows) {
         if((row.sample||(upgraded?'live':'legacy'))!==el('sample').value)continue;
         const tr=document.createElement('tr');
         const title=row.title||campaigns.find(c=>c.id===row.campaign)?.title || row.campaign;
+        if(!row.advertiser.toLowerCase().includes(el('advertiserFilter').value.trim().toLowerCase()) || !title.toLowerCase().includes(el('campaignFilter').value.trim().toLowerCase()) || (el('slotFilter').value && row.placement!==el('slotFilter').value) || (el('platformFilter').value && row.platform!==el('platformFilter').value))continue;
         const values=[row.bucket,row.advertiser,title,row.placement,row.platform,row.impressions,row.clicks,row.ctr==null?'—':row.ctr+'%',row.starts??0,row.seconds??0,row.q25??0,row.q50??0,row.q75??0,row.q100??0];
         csvRows.push(values);
         for(const value of values) {
@@ -362,4 +368,58 @@ handle(el('usage'),'click',async()=>{
   const gb=Number(stats.storage_bytes)/1e9;
   const transfer=Number(stats.hosted_seconds)*1000000/8/1e9;
   el('usageStatus').textContent=gb.toFixed(3)+' GB of ad storage. Estimated hosted video transfer this month: '+transfer.toFixed(2)+' GB at 1 Mbps. '+(gb>=0.8||transfer>=4?'Approaching a free-plan allowance. ':'')+'Actual billed egress includes other traffic. Check Supabase organization usage for metered totals.';
+});
+
+function groupTests(request) {
+  const groups=new Map();
+  for(const row of testReports.filter(r=>r.bucket>=request.first_day && r.bucket<=request.last_day)){
+    const day=new Date(row.bucket+'T00:00:00Z');
+    if(request.period==='week')day.setUTCDate(day.getUTCDate()-(day.getUTCDay()+6)%7);
+    if(request.period==='month')day.setUTCDate(1);
+    const bucket=isoDay(day), key=JSON.stringify([bucket,row.campaign,row.title,row.advertiser,row.placement]);
+    let out=groups.get(key);
+    if(!out){out={...row,bucket};groups.set(key,out)}else{
+      for(const field of ['impressions','clicks','starts','seconds','q25','q50','q75','q100'])out[field]+=row[field];
+    }
+    out.ctr=out.impressions?Math.round(10000*out.clicks/out.impressions)/100:null;
+  }
+  return Array.from(groups.values());
+}
+handle(el('testPreview'),'click',async()=>{
+  stopTest();
+  if(!form.elements.title.value.trim() || !form.elements.advertiser.value.trim())throw Error('Enter the advertiser and campaign title first.');
+  const clip=el('clip'),preview=document.querySelector('.preview');
+  const node=[clip,el('previewImage'),el('previewLogo')].find(n=>!n.hidden);
+  const expectedMedia=Boolean(form.elements.video_url.value || el('imageUpload').files.length || el('logoUpload').files.length || [clip,el('previewImage'),el('previewLogo')].some(n=>n.hasAttribute('src')));
+  const eligible=()=>!document.hidden && (!expectedMedia || (node && !node.hidden)) && (!node || (node===clip ? clip.readyState>=2 : node.complete && node.naturalWidth>0));
+  const row={bucket:isoDay(new Date()),sample:'test',platform:'browser',title:form.elements.title.value,advertiser:form.elements.advertiser.value,
+    campaign:list.value||'draft',placement:form.elements.placement.value,impressions:0,clicks:0,starts:0,seconds:0,q25:0,q50:0,q75:0,q100:0};
+  let ratio=0,since=0,last=0;
+  const observer=new IntersectionObserver(entries=>{ratio=entries[0].intersectionRatio;if(ratio<0.5)since=0},{threshold:[0,0.5,1]});
+  observer.observe(node||preview);
+  el('testStatus').textContent='Measuring this preview in this browser session.';
+  const ended=()=>{if(row.starts && eligible() && ratio>=0.5 && row.seconds>=clip.duration-1){row.seconds=Math.ceil(clip.duration);row.q100=1}};
+  clip.addEventListener('ended',ended);
+  const timer=setInterval(()=>{
+    if(!eligible()||ratio<0.5){since=0;last=0;return}
+    const now=performance.now();
+    if(!since)since=now;
+    if(!row.impressions && now-since>=1000){
+      row.impressions=1;testReports.push(row);el('testClick').hidden=false;
+      el('testStatus').textContent='Test impression recorded. Advertising remains off unless independently enabled.';
+    }
+    if(node===clip && row.impressions && !clip.paused && !clip.seeking && Number.isFinite(clip.duration)){
+      row.starts=1;
+      if(last)row.seconds=Math.min(clip.duration,row.seconds+Math.min((now-last)/1000,0.5));
+      last=now;
+      for(const q of [25,50,75,100])if(row.seconds>=clip.duration*q/100)row['q'+q]=1;
+    }else last=0;
+  },250);
+  const click=()=>{
+    const u=new URL(form.elements.destination.value);
+    if(!row.impressions || !eligible() || ratio<0.5 || u.protocol!=='https:' || u.username || u.password)return;
+    row.clicks=1;window.open(u.href,'_blank','noopener,noreferrer');
+  };
+  el('testClick').onclick=click;
+  stopTest=()=>{observer.disconnect();clip.removeEventListener('ended',ended);clearInterval(timer);row.seconds=Math.round(row.seconds);el('testClick').hidden=true;el('testClick').onclick=null;el('testStatus').textContent='';stopTest=()=>{}};
 });
