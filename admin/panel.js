@@ -2,7 +2,7 @@
 import { projectURL, publishableKey } from './deployment.js';
 const el = id => document.getElementById(id);
 const form = el('editor'), list = el('campaigns');
-let token = '', campaigns = [], upgraded = false;
+let token = '', campaigns = [], upgraded = false, skipReports = false;
 const testReports=[];
 let stopTest=()=>{};
 function signOut() {
@@ -78,6 +78,7 @@ async function enterPanel(auth, passwordRecovery = false) {
     // Detect the additive columns with an authorized, zero-row read.
     try { await api('/rest/v1/ad_campaigns?select=large_art&limit=0'); upgraded=true }
     catch(error){ if(error.status!==400 && error.status!==404)throw error; upgraded=false }
+    skipReports = upgraded;
     for(const field of [form.elements.video_url,form.elements.test_only,el('archive'),el('usage')]) field.disabled=!upgraded;
     form.elements.size.querySelector('option[value="large"],option:last-child').disabled=!upgraded;
     el('releaseStatus').hidden=upgraded;
@@ -289,16 +290,24 @@ handle(filters,'submit',async()=>{
   try {
     const testing=el('sample').value==='test';
     while(true) {
-      const rpc=upgraded?'ad_report_v2':'ad_report';
+      const rpc=skipReports?'ad_report_v3':upgraded?'ad_report_v2':'ad_report';
       const order=upgraded?'bucket.desc,advertiser,campaign,title,placement,platform,sample':'bucket.desc,advertiser,campaign,placement,platform';
-      const rows=testing ? groupTests(request).slice(count,count+perPage) : await api('/rest/v1/rpc/'+rpc+'?limit='+perPage+'&offset='+count+'&order='+order,'POST',request);
+      let rows;
+      if(testing) rows=groupTests(request).slice(count,count+perPage);
+      else {
+        try { rows=await api('/rest/v1/rpc/'+rpc+'?limit='+perPage+'&offset='+count+'&order='+order,'POST',request) }
+        catch(error) {
+          if(skipReports && error.status===404){skipReports=false; continue}
+          throw error;
+        }
+      }
       if(generation!==reportGeneration)return;
       for(const row of rows) {
         if((row.sample||(upgraded?'live':'legacy'))!==el('sample').value)continue;
         const tr=document.createElement('tr');
         const title=row.title||campaigns.find(c=>c.id===row.campaign)?.title || row.campaign;
         if(!row.advertiser.toLowerCase().includes(el('advertiserFilter').value.trim().toLowerCase()) || !title.toLowerCase().includes(el('campaignFilter').value.trim().toLowerCase()) || (el('slotFilter').value && row.placement!==el('slotFilter').value) || (el('platformFilter').value && row.platform!==el('platformFilter').value))continue;
-        const values=[row.bucket,row.advertiser,title,row.placement,row.platform,row.impressions,row.clicks,row.ctr==null?'—':row.ctr+'%',row.starts??0,row.seconds??0,row.q25??0,row.q50??0,row.q75??0,row.q100??0];
+        const values=[row.bucket,row.advertiser,title,row.placement,row.platform,row.impressions,row.clicks,row.ctr==null?'—':row.ctr+'%',row.starts??0,row.seconds??0,row.q25??0,row.q50??0,row.q75??0,row.q100??0,row.skips??0];
         csvRows.push(values);
         for(const value of values) {
           const td=document.createElement('td'); td.textContent=String(value); tr.append(td);
@@ -357,7 +366,7 @@ function compressMP4(file) {
 }
 el('sample').onchange=clearReport;
 el('csv').onclick=()=>{
-  const fields=['Period','Advertiser','Campaign','Placement','Platform','Impressions','Clicks','CTR','Starts','Seconds','25%','50%','75%','100%'];
+  const fields=['Period','Advertiser','Campaign','Placement','Platform','Impressions','Clicks','CTR','Starts','Seconds','25%','50%','75%','100%','Skips'];
   const escape=v=>{let s=String(v??'');if(/^[\s]*[=+@-]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'};
   const text=[fields,...csvRows].map(row=>row.map(escape).join(',')).join('\r\n');
   const link=document.createElement('a');link.href=URL.createObjectURL(new Blob(['\ufeff'+text],{type:'text/csv'}));
